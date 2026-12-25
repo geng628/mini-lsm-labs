@@ -54,8 +54,8 @@ pub(crate) fn map_bound(bound: Bound<&[u8]>) -> Bound<Bytes> {
 impl MemTable {
     /// Week 1 Day 1: create the plain in-memory memtable.
     pub fn create(_id: usize) -> Self {
-        Self{
-            map: Arc::new(SkipMap::<Bytes,Bytes>::new()),
+        Self {
+            map: Arc::new(SkipMap::<Bytes, Bytes>::new()),
             wal: None,
             id: _id,
             approximate_size: Arc::new(AtomicUsize::new(0)),
@@ -102,11 +102,10 @@ impl MemTable {
     /// Week 2 Day 6: also append the data to the write-ahead log.
     /// Week 3 Day 5: route the write through the batch WAL implementation.
     pub fn put(&self, _key: &[u8], _value: &[u8]) -> Result<()> {
-        self.map.insert(Bytes::copy_from_slice(_key),Bytes::copy_from_slice(_value));
-        self.approximate_size.fetch_add(
-            _key.len() + _value.len(),
-            Ordering::Relaxed,
-        );
+        self.map
+            .insert(Bytes::copy_from_slice(_key), Bytes::copy_from_slice(_value));
+        self.approximate_size
+            .fetch_add(_key.len() + _value.len(), Ordering::Relaxed);
         Ok(())
     }
 
