@@ -314,14 +314,28 @@ impl LsmStorageInner {
 
     /// Put a key-value pair into the storage by writing into the current memtable.
     pub fn put(&self, _key: &[u8], _value: &[u8]) -> Result<()> {
-        let state = self.state.read();
-        state.memtable.put(_key,_value)
+        let size = {
+            let state = self.state.read();
+            state.memtable.put(_key,_value)?;
+            state.memtable.approximate_size()
+        };
+        let target_sst_size = self.options.target_sst_size;
+        if size >= target_sst_size{
+            let guard = self.state_lock.lock();
+            let size = {
+                let state = self.state.read();
+                state.memtable.approximate_size()
+            };
+            if size >= target_sst_size {
+                self.force_freeze_memtable(&guard)?;
+            }
+        }
+        Ok(())
     }
 
     /// Remove a key from the storage by writing an empty value.
     pub fn delete(&self, _key: &[u8]) -> Result<()> {
-        let state = self.state.read();
-        state.memtable.put(_key,&[])
+        self.put(_key,&[])
     }
 
     pub(crate) fn path_of_sst_static(path: impl AsRef<Path>, id: usize) -> PathBuf {
@@ -346,7 +360,17 @@ impl LsmStorageInner {
 
     /// Force freeze the current memtable to an immutable memtable
     pub fn force_freeze_memtable(&self, _state_lock_observer: &MutexGuard<'_, ()>) -> Result<()> {
-        unimplemented!()
+        let id = self.next_sst_id();
+        let memtable = Arc::new(MemTable::create(id));
+        let mut guard = self.state.write();
+        let mut snapshot = guard.as_ref().clone();
+        let old_memtable = std::mem::replace(
+            &mut snapshot.memtable,
+            memtable,
+        );
+        snapshot.imm_memtables.insert(0,old_memtable);
+        *guard = Arc::new(snapshot);
+        Ok(())
     }
 
     /// Force flush the earliest-created immutable memtable to disk

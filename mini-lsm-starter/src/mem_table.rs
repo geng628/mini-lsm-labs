@@ -19,6 +19,7 @@ use std::ops::Bound;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use anyhow::Result;
 use bytes::Bytes;
@@ -102,6 +103,10 @@ impl MemTable {
     /// Week 3 Day 5: route the write through the batch WAL implementation.
     pub fn put(&self, _key: &[u8], _value: &[u8]) -> Result<()> {
         self.map.insert(Bytes::copy_from_slice(_key),Bytes::copy_from_slice(_value));
+        self.approximate_size.fetch_add(
+            _key.len() + _value.len(),
+            Ordering::Relaxed,
+        );
         Ok(())
     }
 
