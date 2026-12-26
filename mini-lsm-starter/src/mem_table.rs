@@ -122,8 +122,16 @@ impl MemTable {
     }
 
     /// Get an iterator over a range of keys.
-    pub fn scan(&self, _lower: Bound<&[u8]>, _upper: Bound<&[u8]>) -> MemTableIterator {
-        unimplemented!()
+    pub fn scan(&self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> MemTableIterator {
+        let bounds = (map_bound(lower), map_bound(upper));
+        let mut cursor = MemTableIteratorBuilder {
+            map: Arc::clone(&self.map),
+            iter_builder: move |map| map.range(bounds),
+            item: (Bytes::new(), Bytes::new()),
+        }
+        .build();
+        cursor.advance();
+        cursor
     }
 
     /// Flush the mem-table to SSTable. Implement in week 1 day 6.
@@ -165,22 +173,38 @@ pub struct MemTableIterator {
     item: (Bytes, Bytes),
 }
 
+impl MemTableIterator {
+    fn advance(&mut self) {
+        self.with_mut(|fields| {
+            *fields.item = fields
+                .iter
+                .next()
+                .map(|entry| (entry.key().clone(), entry.value().clone()))
+                .unwrap_or_default();
+        });
+    }
+}
+
 impl StorageIterator for MemTableIterator {
     type KeyType<'a> = KeySlice<'a>;
 
     fn value(&self) -> &[u8] {
-        unimplemented!()
+        &self.borrow_item().1
     }
 
     fn key(&self) -> KeySlice<'_> {
-        unimplemented!()
+        KeySlice::from_slice(&self.borrow_item().0)
     }
 
     fn is_valid(&self) -> bool {
-        unimplemented!()
+        // Empty values are tombstones. Only an empty key marks exhaustion.
+        !self.borrow_item().0.is_empty()
     }
 
     fn next(&mut self) -> Result<()> {
-        unimplemented!()
+        if self.is_valid() {
+            self.advance();
+        }
+        Ok(())
     }
 }
