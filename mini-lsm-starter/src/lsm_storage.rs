@@ -30,6 +30,7 @@ use crate::compact::{
     CompactionController, CompactionOptions, LeveledCompactionController, LeveledCompactionOptions,
     SimpleLeveledCompactionController, SimpleLeveledCompactionOptions, TieredCompactionController,
 };
+use crate::iterators::merge_iterator::MergeIterator;
 use crate::lsm_iterator::{FusedIterator, LsmIterator};
 use crate::manifest::Manifest;
 use crate::mem_table::MemTable;
@@ -393,9 +394,16 @@ impl LsmStorageInner {
     /// Create an iterator over a range of keys.
     pub fn scan(
         &self,
-        _lower: Bound<&[u8]>,
-        _upper: Bound<&[u8]>,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
     ) -> Result<FusedIterator<LsmIterator>> {
-        unimplemented!()
+        let snapshot = self.state.read().clone();
+        // Lower input indices win ties, so scan the newest memtable first.
+        let iters = std::iter::once(&snapshot.memtable)
+            .chain(&snapshot.imm_memtables)
+            .map(|table| Box::new(table.scan(lower, upper)))
+            .collect();
+        let merged = MergeIterator::create(iters);
+        Ok(FusedIterator::new(LsmIterator::new(merged)?))
     }
 }
