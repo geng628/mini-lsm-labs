@@ -17,6 +17,7 @@
 
 use std::cmp::{self};
 use std::collections::BinaryHeap;
+use std::collections::binary_heap::PeekMut;
 
 use anyhow::Result;
 
@@ -59,7 +60,14 @@ pub struct MergeIterator<I: StorageIterator> {
 
 impl<I: StorageIterator> MergeIterator<I> {
     pub fn create(iters: Vec<Box<I>>) -> Self {
-        unimplemented!()
+        let mut iters: BinaryHeap<_> = iters
+            .into_iter()
+            .enumerate()
+            .filter(|(_, iter)| iter.is_valid())
+            .map(|(index, iter)| HeapWrapper(index, iter))
+            .collect();
+        let current = iters.pop();
+        Self { iters, current }
     }
 }
 
@@ -69,18 +77,58 @@ impl<I: 'static + for<'a> StorageIterator<KeyType<'a> = KeySlice<'a>>> StorageIt
     type KeyType<'a> = KeySlice<'a>;
 
     fn key(&self) -> KeySlice<'_> {
-        unimplemented!()
+        self.current
+            .as_ref()
+            .expect("key requires a valid cursor")
+            .1
+            .key()
     }
 
     fn value(&self) -> &[u8] {
-        unimplemented!()
+        self.current
+            .as_ref()
+            .expect("value requires a valid cursor")
+            .1
+            .value()
     }
 
     fn is_valid(&self) -> bool {
-        unimplemented!()
+        self.current.is_some()
     }
 
     fn next(&mut self) -> Result<()> {
-        unimplemented!()
+        let Some(mut current) = self.current.take() else {
+            return Ok(());
+        };
+
+        // Keep the winning key in place until all older copies have been consumed.
+        while let Some(mut top) = self.iters.peek_mut() {
+            if top.1.key() != current.1.key() {
+                break;
+            }
+            if let Err(err) = top.1.next() {
+                // Dropping a modified guard could compare the failed cursor.
+                PeekMut::pop(top);
+                return Err(err);
+            }
+            if !top.1.is_valid() {
+                PeekMut::pop(top);
+            }
+        }
+
+        current.1.next()?;
+        if !current.1.is_valid() {
+            self.current = self.iters.pop();
+            return Ok(());
+        }
+
+        // HeapWrapper reverses the ordering of (key, input index).
+        if let Some(mut top) = self.iters.peek_mut()
+            && *top > current
+        {
+            std::mem::swap(&mut current, &mut *top);
+        }
+        self.current = Some(current);
+        Ok(())
     }
 }
