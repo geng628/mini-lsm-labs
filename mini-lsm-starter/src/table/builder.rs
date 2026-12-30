@@ -12,15 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#![allow(unused_variables)] // TODO(you): remove this lint after implementing this mod
-#![allow(dead_code)] // TODO(you): remove this lint after implementing this mod
-
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
+use bytes::BufMut;
 
-use super::{BlockMeta, SsTable};
+use super::{BlockMeta, FileObject, SsTable, bloom::Bloom};
+use crate::key::KeyBytes;
 use crate::{block::BlockBuilder, key::KeySlice, lsm_storage::BlockCache};
 
 /// Builds an SSTable from key-value pairs.
@@ -31,12 +30,21 @@ pub struct SsTableBuilder {
     data: Vec<u8>,
     pub(crate) meta: Vec<BlockMeta>,
     block_size: usize,
+    key_hashes: Vec<u32>,
 }
 
 impl SsTableBuilder {
     /// Create a builder based on target block size.
     pub fn new(block_size: usize) -> Self {
-        unimplemented!()
+        Self {
+            builder: BlockBuilder::new(block_size),
+            first_key: Vec::new(),
+            last_key: Vec::new(),
+            data: Vec::new(),
+            meta: Vec::new(),
+            block_size,
+            key_hashes: Vec::new(),
+        }
     }
 
     /// Adds a key-value pair to SSTable.
@@ -44,7 +52,31 @@ impl SsTableBuilder {
     /// Note: You should split a new block when the current block is full.(`std::mem::replace` may
     /// be helpful here)
     pub fn add(&mut self, key: KeySlice, value: &[u8]) {
-        unimplemented!()
+        if !self.builder.add(key, value) {
+            self.finish_block();
+            // Re-encode against the new block's prefix, even for an oversized first entry.
+            assert!(
+                self.builder.add(key, value),
+                "empty block rejected a valid entry"
+            );
+        }
+        if self.first_key.is_empty() {
+            self.first_key.extend_from_slice(key.raw_ref());
+        }
+        self.last_key.clear();
+        self.last_key.extend_from_slice(key.raw_ref());
+        // Tombstones must participate in negative lookups too.
+        self.key_hashes.push(farmhash::fingerprint32(key.raw_ref()));
+    }
+
+    fn finish_block(&mut self) {
+        let builder = std::mem::replace(&mut self.builder, BlockBuilder::new(self.block_size));
+        self.meta.push(BlockMeta {
+            offset: self.data.len(),
+            first_key: KeyBytes::from_bytes(std::mem::take(&mut self.first_key).into()),
+            last_key: KeyBytes::from_bytes(std::mem::take(&mut self.last_key).into()),
+        });
+        self.data.extend_from_slice(&builder.build().encode());
     }
 
     /// Get the estimated size of the SSTable.
@@ -52,17 +84,37 @@ impl SsTableBuilder {
     /// Since the data blocks contain much more data than meta blocks, just return the size of data
     /// blocks here.
     pub fn estimated_size(&self) -> usize {
-        unimplemented!()
+        self.data.len()
     }
 
     /// Builds the SSTable and writes it to the given path. Use the `FileObject` structure to manipulate the disk objects.
     pub fn build(
-        #[allow(unused_mut)] mut self,
+        mut self,
         id: usize,
         block_cache: Option<Arc<BlockCache>>,
         path: impl AsRef<Path>,
     ) -> Result<SsTable> {
-        unimplemented!()
+        ensure!(!self.builder.is_empty(), "cannot build an empty SST");
+        self.finish_block();
+        let meta_offset = u32::try_from(self.data.len())?;
+        BlockMeta::encode_block_meta(&self.meta, &mut self.data);
+        self.data.put_u32(meta_offset);
+
+        let bloom_offset = u32::try_from(self.data.len())?;
+        let bits = Bloom::bloom_bits_per_key(self.key_hashes.len(), 0.01);
+        let bloom = Bloom::build_from_key_hashes(&self.key_hashes, bits);
+        bloom.encode(&mut self.data);
+        self.data.put_u32(bloom_offset);
+
+        let file = FileObject::create(path.as_ref(), self.data)?;
+        SsTable::from_parts(
+            id,
+            block_cache,
+            file,
+            self.meta,
+            meta_offset as usize,
+            bloom,
+        )
     }
 
     #[cfg(test)]

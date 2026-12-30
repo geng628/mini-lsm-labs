@@ -23,9 +23,9 @@ use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 pub use builder::SsTableBuilder;
-use bytes::Buf;
+use bytes::{Buf, BufMut};
 pub use iterator::SsTableIterator;
 
 use crate::block::Block;
@@ -45,20 +45,39 @@ pub struct BlockMeta {
 }
 
 impl BlockMeta {
-    /// Encode block meta to a buffer.
-    /// You may add extra fields to the buffer,
-    /// in order to help keep track of `first_key` when decoding from the same buffer in the future.
-    pub fn encode_block_meta(
-        block_meta: &[BlockMeta],
-        #[allow(clippy::ptr_arg)] // remove this allow after you finish
-        buf: &mut Vec<u8>,
-    ) {
-        unimplemented!()
+    /// Each record is offset:u32 followed by two u16-length-prefixed keys.
+    pub fn encode_block_meta(block_meta: &[BlockMeta], buf: &mut Vec<u8>) {
+        for meta in block_meta {
+            buf.put_u32(u32::try_from(meta.offset).expect("SST offset exceeds u32"));
+            for key in [&meta.first_key, &meta.last_key] {
+                buf.put_u16(u16::try_from(key.len()).expect("SST key length exceeds u16"));
+                buf.extend_from_slice(key.raw_ref());
+            }
+        }
     }
 
-    /// Decode block meta from a buffer.
     pub fn decode_block_meta(buf: impl Buf) -> Vec<BlockMeta> {
-        unimplemented!()
+        Self::try_decode(buf).expect("invalid SST metadata")
+    }
+
+    fn try_decode(mut buf: impl Buf) -> Result<Vec<BlockMeta>> {
+        fn read_key(buf: &mut impl Buf) -> Result<KeyBytes> {
+            ensure!(buf.remaining() >= 2, "missing SST key length");
+            let len = usize::from(buf.get_u16());
+            ensure!(len > 0 && len <= buf.remaining(), "invalid SST key length");
+            Ok(KeyBytes::from_bytes(buf.copy_to_bytes(len)))
+        }
+
+        let mut result = Vec::new();
+        while buf.has_remaining() {
+            ensure!(buf.remaining() >= 4, "truncated SST block offset");
+            result.push(Self {
+                offset: buf.get_u32() as usize,
+                first_key: read_key(&mut buf)?,
+                last_key: read_key(&mut buf)?,
+            });
+        }
+        Ok(result)
     }
 }
 
@@ -122,7 +141,67 @@ impl SsTable {
 
     /// Open SSTable from a file.
     pub fn open(id: usize, block_cache: Option<Arc<BlockCache>>, file: FileObject) -> Result<Self> {
-        unimplemented!()
+        // Read the two trailer pointers before loading either variable-sized section.
+        let bloom_end = file.size().checked_sub(4).context("missing Bloom offset")?;
+        let bloom_start = u64::from(file.read(bloom_end, 4)?.as_slice().get_u32());
+        ensure!(bloom_start < bloom_end, "invalid Bloom offset");
+        let meta_end = bloom_start
+            .checked_sub(4)
+            .context("missing metadata offset")?;
+        let meta_start = u64::from(file.read(meta_end, 4)?.as_slice().get_u32());
+        ensure!(meta_start < meta_end, "invalid metadata offset");
+
+        let metadata = file.read(meta_start, meta_end - meta_start)?;
+        let block_meta = BlockMeta::try_decode(bytes::Bytes::from(metadata))?;
+        let bloom = Bloom::decode(&file.read(bloom_start, bloom_end - bloom_start)?)?;
+        Self::from_parts(
+            id,
+            block_cache,
+            file,
+            block_meta,
+            meta_start as usize,
+            bloom,
+        )
+    }
+
+    fn from_parts(
+        id: usize,
+        block_cache: Option<Arc<BlockCache>>,
+        file: FileObject,
+        block_meta: Vec<BlockMeta>,
+        block_meta_offset: usize,
+        bloom: Bloom,
+    ) -> Result<Self> {
+        let first = block_meta.first().context("SST has no blocks")?;
+        ensure!(first.offset == 0, "first block must start at zero");
+        for (idx, meta) in block_meta.iter().enumerate() {
+            ensure!(
+                meta.offset < block_meta_offset && meta.first_key <= meta.last_key,
+                "invalid block metadata at index {idx}"
+            );
+            if idx > 0 {
+                let prev = &block_meta[idx - 1];
+                ensure!(
+                    prev.offset < meta.offset && prev.last_key <= meta.first_key,
+                    "out-of-order block at index {idx}"
+                );
+            }
+        }
+        Ok(Self {
+            first_key: first.first_key.clone(),
+            last_key: block_meta
+                .last()
+                .context("missing final block")?
+                .last_key
+                .clone(),
+            file,
+            block_meta,
+            block_meta_offset,
+            id,
+            block_cache,
+            bloom: Some(bloom),
+            max_ts: 0,
+        })
     }
 
     /// Create a mock SST with only first key + last key metadata
@@ -147,7 +226,17 @@ impl SsTable {
 
     /// Read a block from the disk.
     pub fn read_block(&self, block_idx: usize) -> Result<Arc<Block>> {
-        unimplemented!()
+        let start = self
+            .block_meta
+            .get(block_idx)
+            .context("block index out of range")?
+            .offset;
+        let end = self
+            .block_meta
+            .get(block_idx + 1)
+            .map_or(self.block_meta_offset, |next| next.offset);
+        let data = self.file.read(start as u64, (end - start) as u64)?;
+        Ok(Arc::new(Block::decode(&data)))
     }
 
     /// Read a block from disk, with block cache. (Day 4)

@@ -14,7 +14,7 @@
 
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use bytes::{BufMut, Bytes, BytesMut};
 
 /// Implements a bloom filter
@@ -61,6 +61,7 @@ impl<T: AsMut<[u8]>> BitSliceMut for T {
 impl Bloom {
     /// Decode a bloom filter
     pub fn decode(buf: &[u8]) -> Result<Self> {
+        ensure!(buf.len() >= 2, "missing Bloom bits or probe count");
         let filter = &buf[..buf.len() - 1];
         let k = buf[buf.len() - 1];
         Ok(Self {
@@ -82,6 +83,11 @@ impl Bloom {
         locs as usize
     }
 
+    fn positions(hash: u32, k: u8, nbits: usize) -> impl Iterator<Item = usize> {
+        let delta = hash.rotate_left(15);
+        (0..k).map(move |i| hash.wrapping_add(delta.wrapping_mul(u32::from(i))) as usize % nbits)
+    }
+
     /// Build bloom filter from key hashes
     pub fn build_from_key_hashes(keys: &[u32], bits_per_key: usize) -> Self {
         let k = (bits_per_key as f64 * 0.69) as u32;
@@ -92,7 +98,11 @@ impl Bloom {
         let mut filter = BytesMut::with_capacity(nbytes);
         filter.resize(nbytes, 0);
 
-        // TODO: build the bloom filter
+        for &hash in keys {
+            for bit in Self::positions(hash, k as u8, nbits) {
+                filter.set_bit(bit, true);
+            }
+        }
 
         Self {
             filter: filter.freeze(),
@@ -106,12 +116,7 @@ impl Bloom {
             // potential new encoding for short bloom filters
             true
         } else {
-            let nbits = self.filter.bit_len();
-            let delta = h.rotate_left(15);
-
-            // TODO: probe the bloom filter
-
-            true
+            Self::positions(h, self.k, self.filter.bit_len()).all(|bit| self.filter.get_bit(bit))
         }
     }
 }
