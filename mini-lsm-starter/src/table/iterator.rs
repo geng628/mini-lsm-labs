@@ -52,7 +52,7 @@ impl SsTableIterator {
         if idx == self.table.num_of_blocks() {
             return Ok(());
         }
-        let block = self.table.read_block(idx)?;
+        let block = self.table.read_block_cached(idx)?;
         self.blk_iter = Some(match target {
             Some(key) => BlockIterator::create_and_seek_to_key(block, key),
             None => BlockIterator::create_and_seek_to_first(block),

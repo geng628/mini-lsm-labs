@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#![allow(unused_variables)] // TODO(you): remove this lint after implementing this mod
 #![allow(dead_code)] // TODO(you): remove this lint after implementing this mod
 
 pub(crate) mod bloom;
@@ -241,7 +240,13 @@ impl SsTable {
 
     /// Read a block from disk, with block cache. (Day 4)
     pub fn read_block_cached(&self, block_idx: usize) -> Result<Arc<Block>> {
-        unimplemented!()
+        let Some(cache) = &self.block_cache else {
+            return self.read_block(block_idx);
+        };
+        // Concurrent misses for the same SST block share one load.
+        cache
+            .try_get_with((self.id, block_idx), || self.read_block(block_idx))
+            .map_err(anyhow::Error::msg)
     }
 
     /// First block whose last key is >= key, or num_of_blocks() past the end.
