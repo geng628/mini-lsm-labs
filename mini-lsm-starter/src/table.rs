@@ -244,11 +244,10 @@ impl SsTable {
         unimplemented!()
     }
 
-    /// Find the block that may contain `key`.
-    /// Note: You may want to make use of the `first_key` stored in `BlockMeta`.
-    /// You may also assume the key-value pairs stored in each consecutive block are sorted.
+    /// First block whose last key is >= key, or num_of_blocks() past the end.
     pub fn find_block_idx(&self, key: KeySlice) -> usize {
-        unimplemented!()
+        self.block_meta
+            .partition_point(|meta| meta.last_key.as_key_slice() < key)
     }
 
     /// Get number of data blocks.
