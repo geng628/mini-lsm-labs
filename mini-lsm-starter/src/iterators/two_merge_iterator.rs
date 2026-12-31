@@ -12,19 +12,27 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#![allow(unused_variables)] // TODO(you): remove this lint after implementing this mod
-#![allow(dead_code)] // TODO(you): remove this lint after implementing this mod
+use std::cmp::Ordering;
 
 use anyhow::Result;
 
 use super::StorageIterator;
+
+#[derive(Clone, Copy)]
+enum Current {
+    A,
+    B,
+    // A supplies the visible entry. Both inputs advance on the next call.
+    Both,
+    End,
+}
 
 /// Merges two iterators of different types into one. If the two iterators have the same key, only
 /// produce the key once and prefer the entry from A.
 pub struct TwoMergeIterator<A: StorageIterator, B: StorageIterator> {
     a: A,
     b: B,
-    // Add fields as need
+    current: Current,
 }
 
 impl<
@@ -33,7 +41,21 @@ impl<
 > TwoMergeIterator<A, B>
 {
     pub fn create(a: A, b: B) -> Result<Self> {
-        unimplemented!()
+        let current = Self::select(&a, &b);
+        Ok(Self { a, b, current })
+    }
+
+    fn select(a: &A, b: &B) -> Current {
+        match (a.is_valid(), b.is_valid()) {
+            (false, false) => Current::End,
+            (true, false) => Current::A,
+            (false, true) => Current::B,
+            (true, true) => match a.key().cmp(&b.key()) {
+                Ordering::Less => Current::A,
+                Ordering::Greater => Current::B,
+                Ordering::Equal => Current::Both,
+            },
+        }
     }
 }
 
@@ -45,18 +67,41 @@ impl<
     type KeyType<'a> = A::KeyType<'a>;
 
     fn key(&self) -> Self::KeyType<'_> {
-        unimplemented!()
+        match self.current {
+            Current::A | Current::Both => self.a.key(),
+            Current::B => self.b.key(),
+            Current::End => panic!("key requires a valid cursor"),
+        }
     }
 
     fn value(&self) -> &[u8] {
-        unimplemented!()
+        match self.current {
+            Current::A | Current::Both => self.a.value(),
+            Current::B => self.b.value(),
+            Current::End => panic!("value requires a valid cursor"),
+        }
     }
 
     fn is_valid(&self) -> bool {
-        unimplemented!()
+        !matches!(self.current, Current::End)
     }
 
     fn next(&mut self) -> Result<()> {
-        unimplemented!()
+        // Leave the cursor invalid if either input fails partway through a step.
+        match std::mem::replace(&mut self.current, Current::End) {
+            Current::A => self.a.next()?,
+            Current::B => self.b.next()?,
+            Current::Both => {
+                self.a.next()?;
+                self.b.next()?;
+            }
+            Current::End => return Ok(()),
+        }
+        self.current = Self::select(&self.a, &self.b);
+        Ok(())
+    }
+
+    fn num_active_iterators(&self) -> usize {
+        self.a.num_active_iterators() + self.b.num_active_iterators()
     }
 }
