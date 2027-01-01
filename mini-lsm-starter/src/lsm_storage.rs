@@ -300,25 +300,46 @@ impl LsmStorageInner {
         compaction_filters.push(compaction_filter);
     }
 
-    /// Get a key from the storage. In day 7, this can be further optimized by using a bloom filter.
-    pub fn get(&self, _key: &[u8]) -> Result<Option<Bytes>> {
+    /// Look up the newest record, including deletions, in memory and then L0.
+    pub fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         let snapshot = self.state.read().clone();
-        let result = snapshot.memtable.get(_key);
-        match result {
-            Some(v) if v.is_empty() => return Ok(None),
-            Some(v) => return Ok(Some(v)),
-            None => {}
-        };
-
-        for memtable in &snapshot.imm_memtables {
-            if let Some(value) = memtable.get(_key) {
-                if value.is_empty() {
-                    return Ok(None);
-                }
-                return Ok(Some(value));
+        for table in std::iter::once(&snapshot.memtable).chain(&snapshot.imm_memtables) {
+            if let Some(value) = table.get(key) {
+                return Ok((!value.is_empty()).then_some(value));
             }
         }
-        Ok(None)
+
+        let hash = farmhash::fingerprint32(key);
+        let bound = Bound::Included(key);
+        let mut iters = Vec::new();
+        // Preserve newest-first order so a newer tombstone hides older values.
+        for id in &snapshot.l0_sstables {
+            let table = snapshot
+                .sstables
+                .get(id)
+                .ok_or_else(|| anyhow::anyhow!("missing L0 SST {id}"))?;
+            if !range_overlap(table, bound, bound)
+                || table
+                    .bloom
+                    .as_ref()
+                    .is_some_and(|bloom| !bloom.may_contain(hash))
+            {
+                continue;
+            }
+            let iter = SsTableIterator::create_and_seek_to_key(
+                Arc::clone(table),
+                KeySlice::from_slice(key),
+            )?;
+            iters.push(Box::new(iter));
+        }
+
+        // A lower-bound seek can land on a larger key, even after a Bloom hit.
+        let merged = MergeIterator::create(iters);
+        if !merged.is_valid() || merged.key().raw_ref() != key {
+            return Ok(None);
+        }
+        let value = merged.value();
+        Ok((!value.is_empty()).then(|| Bytes::copy_from_slice(value)))
     }
 
     /// Write a batch of data into the storage. Implement in week 2 day 7.
