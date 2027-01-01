@@ -30,12 +30,15 @@ use crate::compact::{
     CompactionController, CompactionOptions, LeveledCompactionController, LeveledCompactionOptions,
     SimpleLeveledCompactionController, SimpleLeveledCompactionOptions, TieredCompactionController,
 };
-use crate::iterators::merge_iterator::MergeIterator;
+use crate::iterators::{
+    StorageIterator, merge_iterator::MergeIterator, two_merge_iterator::TwoMergeIterator,
+};
+use crate::key::KeySlice;
 use crate::lsm_iterator::{FusedIterator, LsmIterator};
 use crate::manifest::Manifest;
-use crate::mem_table::MemTable;
+use crate::mem_table::{MemTable, map_bound};
 use crate::mvcc::LsmMvccInner;
-use crate::table::SsTable;
+use crate::table::{SsTable, SsTableIterator};
 
 pub type BlockCache = moka::sync::Cache<(usize, usize), Arc<Block>>;
 
@@ -397,13 +400,71 @@ impl LsmStorageInner {
         lower: Bound<&[u8]>,
         upper: Bound<&[u8]>,
     ) -> Result<FusedIterator<LsmIterator>> {
+        use Bound::{Excluded, Included, Unbounded};
+
+        // Both groups must use the same snapshot. Release the lock before any file I/O.
         let snapshot = self.state.read().clone();
-        // Lower input indices win ties, so scan the newest memtable first.
-        let iters = std::iter::once(&snapshot.memtable)
-            .chain(&snapshot.imm_memtables)
-            .map(|table| Box::new(table.scan(lower, upper)))
-            .collect();
-        let merged = MergeIterator::create(iters);
-        Ok(FusedIterator::new(LsmIterator::new(merged)?))
+        let empty = match (lower, upper) {
+            (Unbounded, _) | (_, Unbounded) => false,
+            (Included(lo), Included(hi)) => lo > hi,
+            (Included(lo) | Excluded(lo), Included(hi) | Excluded(hi)) => lo >= hi,
+        };
+        let mut mem_iters = Vec::new();
+        let mut sst_iters = Vec::new();
+        if !empty {
+            for table in std::iter::once(&snapshot.memtable).chain(&snapshot.imm_memtables) {
+                mem_iters.push(Box::new(table.scan(lower, upper)));
+            }
+
+            // Preserve newest-first L0 order even when skipping disjoint files.
+            for id in &snapshot.l0_sstables {
+                let table = snapshot
+                    .sstables
+                    .get(id)
+                    .ok_or_else(|| anyhow::anyhow!("missing L0 SST {id}"))?;
+                if !range_overlap(table, lower, upper) {
+                    continue;
+                }
+                let mut iter = match lower {
+                    Unbounded => SsTableIterator::create_and_seek_to_first(Arc::clone(table))?,
+                    Included(key) | Excluded(key) => SsTableIterator::create_and_seek_to_key(
+                        Arc::clone(table),
+                        KeySlice::from_slice(key),
+                    )?,
+                };
+                // A missing lower bound already positions the cursor on a greater key.
+                if let Excluded(key) = lower {
+                    while iter.is_valid() && iter.key().raw_ref() == key {
+                        iter.next()?;
+                    }
+                }
+                sst_iters.push(Box::new(iter));
+            }
+        }
+
+        let merged = TwoMergeIterator::create(
+            MergeIterator::create(mem_iters),
+            MergeIterator::create(sst_iters),
+        )?;
+        Ok(FusedIterator::new(LsmIterator::new(
+            merged,
+            map_bound(upper),
+        )?))
     }
+}
+
+fn range_overlap(table: &SsTable, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> bool {
+    let first = table.first_key().raw_ref();
+    let last = table.last_key().raw_ref();
+    let reaches_lower = match lower {
+        Bound::Included(key) => last >= key,
+        Bound::Excluded(key) => last > key,
+        Bound::Unbounded => true,
+    };
+    let starts_before_end = match upper {
+        Bound::Included(key) => first <= key,
+        Bound::Excluded(key) => first < key,
+        Bound::Unbounded => true,
+    };
+    reaches_lower && starts_before_end
 }

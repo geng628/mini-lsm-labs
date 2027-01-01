@@ -12,32 +12,36 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#![allow(unused_variables)] // TODO(you): remove this lint after implementing this mod
-#![allow(dead_code)] // TODO(you): remove this lint after implementing this mod
+use std::ops::Bound;
 
 use anyhow::Result;
+use bytes::Bytes;
 
 use crate::{
-    iterators::{StorageIterator, merge_iterator::MergeIterator},
+    iterators::{
+        StorageIterator, merge_iterator::MergeIterator, two_merge_iterator::TwoMergeIterator,
+    },
     mem_table::MemTableIterator,
+    table::SsTableIterator,
 };
 
-/// Represents the internal type for an LSM iterator. This type will be changed across the course for multiple times.
-type LsmIteratorInner = MergeIterator<MemTableIterator>;
+type LsmIteratorInner =
+    TwoMergeIterator<MergeIterator<MemTableIterator>, MergeIterator<SsTableIterator>>;
 
 pub struct LsmIterator {
     inner: LsmIteratorInner,
+    end_bound: Bound<Bytes>,
 }
 
 impl LsmIterator {
-    pub(crate) fn new(iter: LsmIteratorInner) -> Result<Self> {
-        let mut cursor = Self { inner: iter };
+    pub(crate) fn new(inner: LsmIteratorInner, end_bound: Bound<Bytes>) -> Result<Self> {
+        let mut cursor = Self { inner, end_bound };
         cursor.skip_tombstones()?;
         Ok(cursor)
     }
 
     fn skip_tombstones(&mut self) -> Result<()> {
-        while self.inner.is_valid() && self.inner.value().is_empty() {
+        while self.is_valid() && self.inner.value().is_empty() {
             self.inner.next()?;
         }
         Ok(())
@@ -49,6 +53,11 @@ impl StorageIterator for LsmIterator {
 
     fn is_valid(&self) -> bool {
         self.inner.is_valid()
+            && match &self.end_bound {
+                Bound::Included(end) => self.key() <= end.as_ref(),
+                Bound::Excluded(end) => self.key() < end.as_ref(),
+                Bound::Unbounded => true,
+            }
     }
 
     fn key(&self) -> &[u8] {
@@ -60,7 +69,7 @@ impl StorageIterator for LsmIterator {
     }
 
     fn next(&mut self) -> Result<()> {
-        if self.inner.is_valid() {
+        if self.is_valid() {
             self.inner.next()?;
         }
         self.skip_tombstones()
